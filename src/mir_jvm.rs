@@ -741,6 +741,51 @@ fn string_helpers() -> Vec<JvmMethod> {
         ];
         v.push(JvmMethod { name: String::from("__strtoint"), desc: String::from("(J)J"), is_static: true, max_locals: 2, max_stack: 6, code });
     }
+    // __strsplit(J,J)J : split strtab[h1] on strtab[h2] (literal separator, -1 limit keeps
+    // trailing empty parts) and return an internal list block [len][cap][data] whose elements are
+    // tagged string handles.
+    {
+        use JOp::*;
+        let code = alloc::vec![
+            GetStatic(String::from(CLASS), String::from("strtab"), String::from("[Ljava/lang/String;")),
+            Load(0), Const(STR_TAG), LXor, L2I, AALoad,
+            GetStatic(String::from(CLASS), String::from("strtab"), String::from("[Ljava/lang/String;")),
+            Load(2), Const(STR_TAG), LXor, L2I, AALoad,
+            ConstInt(0),
+            InvokeVirtual(String::from("java/lang/String"), String::from("split"), String::from("(Ljava/lang/String;I)[Ljava/lang/String;")),
+            AStore(4),
+            // n = parts.length (int, slot 6)
+            ALoad(4), ArrayLength, IStore(6),
+            // list block: topp = (arenaTop + 7) & ~7 (slot 8)
+            GetStatic(String::from(CLASS), String::from("arenaTop"), String::from("J")),
+            Const(7), LAdd, Const(-8), LAnd, Store(8),
+            // data ptr = topp + 24 (slot 10) ; arenaTop = data + n*8
+            Load(8), Const(24), LAdd, Store(10),
+            Load(10), ILoad(6), I2L, Const(8), LMul, LAdd,
+            PutStatic(String::from(CLASS), String::from("arenaTop"), String::from("J")),
+            // arena8[topp>>3] = n ; arena8[(topp+8)>>3] = n ; arena8[(topp+16)>>3] = data
+            GetStatic(String::from(CLASS), String::from("arena8"), String::from("[J")),
+            Load(8), Const(3), L2I, LShr, L2I, ILoad(6), I2L, Lastore,
+            GetStatic(String::from(CLASS), String::from("arena8"), String::from("[J")),
+            Load(8), Const(8), LAdd, Const(3), L2I, LShr, L2I, ILoad(6), I2L, Lastore,
+            GetStatic(String::from(CLASS), String::from("arena8"), String::from("[J")),
+            Load(8), Const(16), LAdd, Const(3), L2I, LShr, L2I, Load(10), Lastore,
+            // loop i = 0..n-1 (slot 12)
+            ConstInt(0), IStore(12),
+            Label(String::from("ss_lp")),
+            ILoad(12), ILoad(6), IfICmpGe(String::from("ss_done")),
+            GetStatic(String::from(CLASS), String::from("arena8"), String::from("[J")),
+            Load(10), Const(3), L2I, LShr, L2I, ILoad(12), IAdd,
+            ALoad(4), ILoad(12), AALoad,
+            InvokeStatic(String::from(CLASS), String::from("__hoststr_new"), String::from("(Ljava/lang/String;)J")),
+            Lastore,
+            ILoad(12), ConstInt(1), IAdd, IStore(12),
+            Goto(String::from("ss_lp")),
+            Label(String::from("ss_done")),
+            Load(8), LReturn,
+        ];
+        v.push(JvmMethod { name: String::from("__strsplit"), desc: String::from("(JJ)J"), is_static: true, max_locals: 16, max_stack: 12, code });
+    }
     v
 }
 
@@ -3152,8 +3197,7 @@ fn lower_rt(
             Ok(())
         }
         // String ops are implemented below by calling the real `java.lang.String` methods.
-        Rt::StrSplit
-        | Rt::FloorDiv | Rt::ListLastIndex | Rt::ListCount | Rt::ListAny
+        Rt::FloorDiv | Rt::ListLastIndex | Rt::ListCount | Rt::ListAny
         | Rt::ListAll | Rt::ListMin | Rt::ListMax | Rt::ListDistinct | Rt::ListSetAdd | Rt::ListSetUnion
         | Rt::ListSetInter | Rt::ListSetDiff | Rt::ListPop | Rt::ListZip | Rt::DictKeys | Rt::DictValues
         | Rt::DictSetDefault | Rt::DictPop | Rt::DictMerge | Rt::ResNew | Rt::ListConcat | Rt::ListGet
@@ -3231,6 +3275,13 @@ fn lower_rt(
                     else { code.push(JOp::I2L); code.push(JOp::Store(sl(*d))); }
                 } else { code.push(JOp::PopInt); }
             }
+            Ok(())
+        }
+        Rt::StrSplit => {
+            load_as_long(code, args[0], rty, sl);
+            load_as_long(code, args[1], rty, sl);
+            code.push(JOp::InvokeStatic(String::from(CLASS), String::from("__strsplit"), String::from("(JJ)J")));
+            if let Some(d) = dst { store_long_result(code, *d, rty, sl); } else { code.push(JOp::Pop); }
             Ok(())
         }
         Rt::ValToStr => {
